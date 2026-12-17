@@ -1,14 +1,18 @@
-import https from 'https';
 import pkg from '../package.json' with { type: 'json' };
 
 export type Options = {
   token: string;
   host?: string;
+  timeout?: number;
 };
 
-const DEFAULT_OPTIONS: Options = {
+const DEFAULT_TIMEOUT_MS = 5_000;
+const MAX_DRAIN_BYTES = 64 * 1024;
+
+const DEFAULT_OPTIONS: Required<Options> = {
   token: '',
   host: 'https://hub.vemetric.com',
+  timeout: DEFAULT_TIMEOUT_MS,
 };
 
 function getBasicRequestHeaders(token: string) {
@@ -17,6 +21,40 @@ function getBasicRequestHeaders(token: string) {
     'V-SDK': 'node',
     'V-SDK-Version': pkg.version,
   };
+}
+
+async function drainResponseBody(response: Response): Promise<void> {
+  const body = response.body;
+  if (!body || response.bodyUsed) {
+    return;
+  }
+
+  const reader = body.getReader();
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+
+      totalBytes += value?.byteLength ?? 0;
+      if (totalBytes > MAX_DRAIN_BYTES) {
+        await reader.cancel();
+        break;
+      }
+    }
+  } catch (error) {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore cancel errors after a read failure
+    }
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 type UserDataProps = {
@@ -40,53 +78,66 @@ type UserUpdateProps = {
 };
 
 export class Vemetric {
-  private options: Options = DEFAULT_OPTIONS;
+  private options: Required<Options> = DEFAULT_OPTIONS;
 
   constructor(options: Options) {
     if (!options.token || options.token.length < 3) {
       throw new Error('Please provide your Public Token.');
     }
 
-    this.options = { ...DEFAULT_OPTIONS, ...options };
+    if (options.timeout !== undefined && (!Number.isFinite(options.timeout) || options.timeout <= 0)) {
+      throw new Error('Timeout must be a positive number.');
+    }
+
+    this.options = {
+      token: options.token,
+      host: options.host ?? DEFAULT_OPTIONS.host,
+      timeout: options.timeout ?? DEFAULT_OPTIONS.timeout,
+    };
   }
 
   private async sendRequest(
     path: string,
     payload?: Record<string, unknown>,
     headers?: Record<string, string | undefined>,
-  ) {
-    return new Promise((resolve, reject) => {
-      const data = payload ? JSON.stringify(payload) : undefined;
+  ): Promise<void> {
+    const data = payload ? JSON.stringify(payload) : undefined;
+    const requestHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
 
-      const req = https.request(
-        `${this.options.host}${path}`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': data ? Buffer.byteLength(data) : undefined,
-            ...headers,
-          },
-        },
-        (res) => {
-          if (typeof res.statusCode === 'number' && res.statusCode >= 200 && res.statusCode < 300) {
-            resolve(res);
-          } else {
-            reject({
-              status: res.statusCode,
-              statusText: res.statusMessage,
-            });
-          }
-        },
-      );
+    if (headers) {
+      for (const [key, value] of Object.entries(headers)) {
+        if (value !== undefined) {
+          requestHeaders[key] = value;
+        }
+      }
+    }
 
-      req.on('error', (e) => {
-        reject(e);
-      });
-
-      req.write(data);
-      req.end();
+    const response = await fetch(`${this.options.host}${path}`, {
+      method: 'POST',
+      headers: requestHeaders,
+      body: data,
+      signal: AbortSignal.timeout(this.options.timeout),
     });
+
+    let drainError: unknown;
+    try {
+      await drainResponseBody(response);
+    } catch (error) {
+      drainError = error;
+    }
+
+    if (!response.ok) {
+      throw {
+        status: response.status,
+        statusText: response.statusText,
+      };
+    }
+
+    if (drainError !== undefined) {
+      throw drainError;
+    }
   }
 
   async trackEvent(eventName: string, { eventData, userIdentifier, userDisplayName, userData }: EventProps) {
